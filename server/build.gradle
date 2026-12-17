@@ -34,7 +34,6 @@ android {
 
     tasks.register('copyServer', Copy) {
         def buildType = gradle.startParameter.taskNames.any { it.endsWith('Release') } ? 'Release' : 'Debug'
-        dependsOn 'deleteServer'
         dependsOn("assemble${buildType}")
 
         def release_file = 'build/outputs/apk/release/server-release-unsigned.apk'

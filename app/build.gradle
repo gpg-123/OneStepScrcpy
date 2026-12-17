@@ -63,7 +63,7 @@ android {
 
     productFlavors {
         scrcpy {
-            applicationId = "org.client.scrcpy"
+            applicationId = "org.client.scrcpy.multi"
         }
     }
 
