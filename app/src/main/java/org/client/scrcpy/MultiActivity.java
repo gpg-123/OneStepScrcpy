@@ -6,6 +6,7 @@ import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.text.TextUtils;
@@ -17,6 +18,7 @@ import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
@@ -60,11 +62,17 @@ public class MultiActivity extends Activity {
     // 还没拿到被控手机分辨率时，用常见的竖屏比例占位
     private static final int[] DEFAULT_REMOTE_SIZE = {1080, 2340};
 
-    // 小窗口那一列占舞台宽度的比例
-    private static final float THUMB_AREA_RATIO = 0.26f;
+    // 计算窗口大小时，主窗口/小窗口的宽高比上限（被控手机横屏时不至于把版面撑坏）
+    private static final double MAX_MAIN_ASPECT = 0.9;
+    private static final double MAX_THUMB_ASPECT = 0.75;
     // 拖动大窗口超过舞台宽度的这个比例，松手后就换边
     private static final float DRAG_SWAP_RATIO = 0.2f;
     private static final int HANDLE_HEIGHT_DP = 20;
+    // 上半部分三行（信息卡片 / 工具栏 / 常用应用）的最小高度，单位 dp。
+    // 屏幕上剩下的高度会按比例再加给这三行。想让上半部分更高就调大，想让窗口更大就调小。
+    private static final int TOP_CARD_MIN_DP = 56;
+    private static final int TOP_BAR_MIN_DP = 60;
+    private static final int TOP_APPS_MIN_DP = 84;
     private static final long LONG_PRESS_MS = 600;
     private static final long INFO_REFRESH_MS = 30_000;
 
@@ -147,6 +155,14 @@ public class MultiActivity extends Activity {
     private boolean autoStarted = false;
     private boolean jarReady = false;
 
+    private LinearLayout rootView;
+    private LinearLayout topPanel;
+    private LinearLayout infoCard;
+    private LinearLayout toolBar;
+    private HorizontalScrollView appsScroll;
+    private int appIconPx = 0;
+    private int lastInnerH = 0;
+
     private FrameLayout stage;
     private TextView topTitle;
     private TextView topSub;
@@ -198,76 +214,91 @@ public class MultiActivity extends Activity {
 
     private View buildUi() {
         LinearLayout root = new LinearLayout(this);
+        rootView = root;
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.BLACK);
         root.setFitsSystemWindows(true);
 
+        // 顶部区域的高度由 layoutStage() 根据窗口排布算出来，这里的数值只是初始值
         LinearLayout top = new LinearLayout(this);
+        topPanel = top;
         top.setOrientation(LinearLayout.VERTICAL);
-        top.setPadding(dp(8), dp(4), dp(8), dp(2));
+        top.setPadding(dp(8), dp(4), dp(8), dp(4));
 
         // 1. 信息卡片
         LinearLayout card = new LinearLayout(this);
+        infoCard = card;
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(14), dp(10), dp(14), dp(10));
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(dp(16), dp(6), dp(16), dp(6));
         GradientDrawable cardBg = new GradientDrawable();
         cardBg.setColor(0xFF1B2430);
-        cardBg.setCornerRadius(dp(16));
+        cardBg.setCornerRadius(dp(18));
         card.setBackground(cardBg);
         topTitle = new TextView(this);
         topTitle.setTextColor(Color.WHITE);
-        topTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+        topTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
         topTitle.setSingleLine(true);
         topTitle.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         topSub = new TextView(this);
         topSub.setTextColor(0xFF9FB0C3);
-        topSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        topSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         topSub.setSingleLine(true);
         card.addView(topTitle);
         card.addView(topSub);
-        top.addView(card, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(56));
+        cardLp.bottomMargin = dp(4);
+        top.addView(card, cardLp);
 
-        // 2. 工具栏：返回 / 主页 / 最近任务 | 标题 | 设置
+        // 2. 工具栏：返回 / 主页 / 最近任务（又大又宽，方便点按） | 标题 | 设置
         LinearLayout bar = new LinearLayout(this);
+        toolBar = bar;
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.addView(toolButton("◁", v -> sendKeyToFocus(KEY_BACK)));
-        bar.addView(toolButton("○", v -> sendKeyToFocus(KEY_HOME)));
-        bar.addView(toolButton("▢", v -> sendKeyToFocus(KEY_APP_SWITCH)));
+        bar.addView(toolButton("◁", v -> sendKeyToFocus(KEY_BACK)), weightLp(1.25f));
+        bar.addView(toolButton("○", v -> sendKeyToFocus(KEY_HOME)), weightLp(1.25f));
+        bar.addView(toolButton("▢", v -> sendKeyToFocus(KEY_APP_SWITCH)), weightLp(1.25f));
         TextView title = new TextView(this);
         title.setText("One Step");
         title.setTextColor(0xFF7A8798);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
         title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         title.setGravity(Gravity.CENTER);
-        bar.addView(title, new LinearLayout.LayoutParams(0, dp(40), 1f));
-        bar.addView(toolButton("⚙", v -> showMainMenu()));
-        top.addView(bar, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        title.setSingleLine(true);
+        bar.addView(title, weightLp(1.35f));
+        bar.addView(toolButton("⚙", v -> showMainMenu()), weightLp(0.8f));
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(60));
+        barLp.bottomMargin = dp(4);
+        top.addView(bar, barLp);
 
         // 3. 常用应用
         HorizontalScrollView scroll = new HorizontalScrollView(this);
+        appsScroll = scroll;
         scroll.setHorizontalScrollBarEnabled(false);
         appRow = new LinearLayout(this);
         appRow.setOrientation(LinearLayout.HORIZONTAL);
         appRow.setGravity(Gravity.CENTER_VERTICAL);
         scroll.addView(appRow, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT));
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.MATCH_PARENT));
         top.addView(scroll, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(84)));
 
         root.addView(top, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(216)));
 
-        // 4. 舞台
+        // 4. 舞台：高度由 layoutStage() 决定，正好等于大窗口的高度
         stage = new FrameLayout(this);
         for (int i = 0; i < SLOT_COUNT; i++) {
             stage.addView(buildSlotView(slots[i]));
         }
-        stage.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+        root.addView(stage, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(300)));
+
+        root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
             if ((r - l) != (or - ol) || (b - t) != (ob - ot)) {
-                stage.post(() -> {
+                root.post(() -> {
                     layoutStage();
                     if (!autoStarted) {
                         autoStarted = true;
@@ -276,22 +307,33 @@ public class MultiActivity extends Activity {
                 });
             }
         });
-        root.addView(stage, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
         return root;
+    }
+
+    private LinearLayout.LayoutParams weightLp(float weight) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.MATCH_PARENT, weight);
+        lp.setMargins(dp(3), dp(3), dp(3), dp(3));
+        return lp;
+    }
+
+    private GradientDrawable roundedBg(int color) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(color);
+        g.setCornerRadius(dp(16));
+        return g;
     }
 
     private TextView toolButton(String text, View.OnClickListener listener) {
         TextView tv = new TextView(this);
         tv.setText(text);
         tv.setTextColor(Color.WHITE);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28);
         tv.setGravity(Gravity.CENTER);
-        tv.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(40)));
-        TypedValue outValue = new TypedValue();
-        if (getTheme().resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, outValue, true)) {
-            tv.setBackgroundResource(outValue.resourceId);
-        }
+        StateListDrawable bg = new StateListDrawable();
+        bg.addState(new int[]{android.R.attr.state_pressed}, roundedBg(0xFF3F5270));
+        bg.addState(new int[]{}, roundedBg(0xFF222B38));
+        tv.setBackground(bg);
         tv.setOnClickListener(listener);
         return tv;
     }
@@ -484,53 +526,126 @@ public class MultiActivity extends Activity {
         return slot.lastSize != null ? slot.lastSize : DEFAULT_REMOTE_SIZE;
     }
 
+    private int innerHeight() {
+        return rootView.getHeight() - rootView.getPaddingTop() - rootView.getPaddingBottom();
+    }
+
+    private double aspectOf(Slot slot) {
+        int[] r = remoteSize(slot);
+        return (double) r[0] / (double) r[1];
+    }
+
+    private void setHeight(View v, int h) {
+        ViewGroup.LayoutParams lp = v.getLayoutParams();
+        if (lp != null && lp.height != h) {
+            lp.height = h;
+            v.setLayoutParams(lp);
+        }
+    }
+
     /**
-     * OneStep 布局：永远是 1 个主窗口 + 一列 3 个小窗口（左边或右边）。
-     * 每个画面按被控手机的宽高比缩放，居中放进自己的格子，保证不变形、触控坐标准确。
+     * OneStep 布局：1 个主窗口 + 一列 3 个小窗口（左边或右边），紧密排列、不留空隙。
+     *
+     * 思路：先由主窗口、小窗口的宽高比和屏幕宽度，算出"整块舞台"能有多高（Hc），
+     * 小窗口列 3 个格子各占 Hc/3，所以列的总高度正好等于主窗口高度；
+     * 屏幕上剩下的高度全部给上半部分的三行，所以底部不会留白，上半部分的三行也会自动变高。
+     * 如果屏幕太矮（比如横屏），则舞台高度受限，左右两边会留一点黑边，整块居中。
      */
     private void layoutStage() {
-        if (dragging) {
+        if (dragging || rootView == null) {
             return;
         }
-        int sw = stage.getWidth();
-        int sh = stage.getHeight();
-        if (sw <= 0 || sh <= 0) {
+        int rw = rootView.getWidth() - rootView.getPaddingLeft() - rootView.getPaddingRight();
+        int rh = innerHeight();
+        if (rw <= 0 || rh <= 0) {
             return;
         }
+        lastInnerH = rh;
+
+        // 上半部分三行的最小高度（竖屏 / 横屏）
+        float f = rw > rh ? 0.62f : 1f;
+        int cardMin = dp(Math.round(TOP_CARD_MIN_DP * f));
+        int barMin = dp(Math.round(TOP_BAR_MIN_DP * f));
+        int appsMin = dp(Math.round(TOP_APPS_MIN_DP * f));
+        int overhead = dp(16); // 上下内边距 8dp + 行间距 8dp
+        int minTop = cardMin + barMin + appsMin + overhead;
+
         Slot focus = slots[focusIndex];
-        int gap = dp(4);
-        int tw = Math.round(sw * THUMB_AREA_RATIO);
-        int fw = sw - tw - gap;
-        int fx;
+        int padF = dp(2);
+        int padT = dp(1);
+        int gap = dp(3);
+        int handleH = dp(HANDLE_HEIGHT_DP);
+
+        double am = Math.min(MAX_MAIN_ASPECT, aspectOf(focus));
+        double at = 0.3;
+        for (Slot slot : slots) {
+            if (slot != focus) {
+                at = Math.max(at, Math.min(MAX_THUMB_ASPECT, aspectOf(slot)));
+            }
+        }
+
+        // 总宽度 = 主窗口宽 + 间隙 + 小窗口列宽，写成关于 Hc 的一次函数后解出 Hc
+        double a = am + at / 3.0;
+        double b = -am * (handleH + 2 * padF) + 2 * padF + gap - at * 2 * padT + 2 * padT;
+        int hcByWidth = (int) Math.floor((rw - b) / a);
+        int hcByHeight = rh - minTop;
+        int hc = Math.min(hcByWidth, hcByHeight);
+        hc = Math.max(dp(180), hc);
+        hc = (hc / 3) * 3; // 3 个小窗口正好均分
+        int top = Math.max(minTop, rh - hc);
+
+        // 上半部分三行：在最小高度的基础上，按比例分配多出来的高度
+        int rowsTotal = top - overhead;
+        int extra = rowsTotal - (cardMin + barMin + appsMin);
+        int cardH = cardMin + Math.round(extra * 0.25f);
+        int barH = barMin + Math.round(extra * 0.40f);
+        int appsH = rowsTotal - cardH - barH;
+        setHeight(topPanel, top);
+        setHeight(infoCard, cardH);
+        setHeight(toolBar, barH);
+        setHeight(appsScroll, appsH);
+        setHeight(stage, hc);
+
+        int newIcon = Math.max(dp(36), Math.min(dp(58), appsH - dp(24)));
+        if (newIcon != appIconPx) {
+            appIconPx = newIcon;
+            refreshApps();
+        }
+
+        // 主窗口格子、小窗口列的宽度，整块左右居中
+        int mainCellW = (int) Math.round(am * (hc - handleH - 2 * padF) + 2 * padF);
+        int colW = (int) Math.round(at * (hc / 3.0 - 2 * padT) + 2 * padT);
+        int groupW = mainCellW + gap + colW;
+        int x0 = Math.max(0, (rw - groupW) / 2);
+        int mx;
         int tx;
         if (thumbOnRight) {
-            fx = 0;
-            tx = sw - tw;
+            mx = x0;
+            tx = x0 + mainCellW + gap;
         } else {
-            tx = 0;
-            fx = tw + gap;
+            tx = x0;
+            mx = x0 + colW + gap;
         }
 
-        place(focus, fx, 0, fw, sh, true);
-
-        int others = SLOT_COUNT - 1;
-        int bh = sh / others;
+        place(focus, mx, 0, mainCellW, hc, true);
+        int cellH = hc / 3;
         int k = 0;
         for (Slot slot : slots) {
             if (slot == focus) {
                 continue;
             }
-            place(slot, tx, k * bh, tw, bh, false);
+            place(slot, tx, k * cellH, colW, cellH, false);
             k++;
         }
     }
 
-    private void place(Slot slot, int bx, int by, int bw, int bh, boolean focused) {
-        int pad = dp(2);
+    /** 把一台手机的画面按它自己的宽高比放进指定的格子里（不变形），居中。 */
+    private void place(Slot slot, int cx, int cy, int cw, int ch, boolean focused) {
+        int pad = focused ? dp(2) : dp(1);
         int handleH = focused ? dp(HANDLE_HEIGHT_DP) : 0;
         int[] r = remoteSize(slot);
-        int availW = Math.max(1, bw - 2 * pad);
-        int availH = Math.max(1, bh - 2 * pad - handleH);
+        int availW = Math.max(1, cw - 2 * pad);
+        int availH = Math.max(1, ch - 2 * pad - handleH);
         float scale = Math.min((float) availW / r[0], (float) availH / r[1]);
         int w = Math.max(1, Math.round(r[0] * scale));
         int h = Math.max(1, Math.round(r[1] * scale));
@@ -539,9 +654,10 @@ public class MultiActivity extends Activity {
         int frameH = h + 2 * pad + handleH;
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(frameW, frameH);
         lp.gravity = Gravity.TOP | Gravity.START;
-        lp.leftMargin = bx + (bw - frameW) / 2;
-        lp.topMargin = by + (bh - frameH) / 2;
+        lp.leftMargin = cx + (cw - frameW) / 2;
+        lp.topMargin = cy + (ch - frameH) / 2;
         slot.frame.setLayoutParams(lp);
+        slot.frame.setPadding(pad, pad, pad, pad);
         slot.frame.setTranslationX(0);
         slot.frame.setVisibility(View.VISIBLE);
 
@@ -588,8 +704,8 @@ public class MultiActivity extends Activity {
                 sizeChanged = true;
             }
         }
-        // 刚连上拿到真实分辨率，或被控手机旋转后，重新按新的宽高比摆放
-        if (sizeChanged) {
+        // 刚连上拿到真实分辨率、被控手机旋转、或系统栏高度变了，重新摆放
+        if (sizeChanged || (rootView != null && innerHeight() != lastInnerH)) {
             layoutStage();
         }
 
@@ -758,7 +874,8 @@ public class MultiActivity extends Activity {
         LinearLayout chip = new LinearLayout(this);
         chip.setOrientation(LinearLayout.VERTICAL);
         chip.setGravity(Gravity.CENTER_HORIZONTAL);
-        chip.setPadding(dp(6), dp(4), dp(6), dp(4));
+        chip.setPadding(dp(6), dp(2), dp(6), dp(2));
+        int iconPx = appIconPx > 0 ? appIconPx : dp(48);
 
         TextView icon = new TextView(this);
         icon.setText(label.equals("编辑") ? "＋" : label.substring(0, 1).toUpperCase());
@@ -770,7 +887,7 @@ public class MultiActivity extends Activity {
         bg.setShape(GradientDrawable.OVAL);
         bg.setColor(color);
         icon.setBackground(bg);
-        chip.addView(icon, new LinearLayout.LayoutParams(dp(46), dp(46)));
+        chip.addView(icon, new LinearLayout.LayoutParams(iconPx, iconPx));
 
         TextView name = new TextView(this);
         name.setText(label);
@@ -779,7 +896,7 @@ public class MultiActivity extends Activity {
         name.setSingleLine(true);
         name.setGravity(Gravity.CENTER);
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        chip.addView(name, new LinearLayout.LayoutParams(dp(56), LinearLayout.LayoutParams.WRAP_CONTENT));
+        chip.addView(name, new LinearLayout.LayoutParams(iconPx + dp(14), LinearLayout.LayoutParams.WRAP_CONTENT));
 
         chip.setOnClickListener(listener);
         return chip;
