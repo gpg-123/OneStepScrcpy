@@ -25,13 +25,17 @@ import android.widget.Toast;
 import org.client.scrcpy.utils.AdbHelper;
 import org.client.scrcpy.utils.Util;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
- * 多手机控制：同一个界面里同时控制多台被控手机（目前 2 台）。
+ * 多手机控制：同一个界面里同时控制多台被控手机（最多 4 台）。
  *
- * 交互（OneStep 风格的"焦点放大"）：
- *  - 一台手机作为"焦点"，占据屏幕的大部分，接收触控；
- *  - 其余手机缩成小窗口，竖屏时排在底部，横屏时排在右侧；
- *  - 点击小窗口，它就变成焦点，原来的焦点缩成小窗口。
+ * OneStep 风格布局：
+ *  - 一台手机作为"焦点"，是一个大窗口，接收触控；
+ *  - 其余手机缩成小窗口，竖着排成一列，贴在大窗口的左边或右边；
+ *  - 点击小窗口，它就变成焦点，原来的焦点缩成小窗口；
+ *  - 按住大窗口顶部的拖动条，向小窗口所在的那一侧拖，松手后大窗口和小窗口列互换左右位置。
  *
  * 不依赖 MainActivity，直接使用 SendCommands（推送并启动 server）+ Session（画面和触控）。
  * 每台手机使用不同的本地转发端口（7108、7109…），不会和单机界面（7008）冲突。
@@ -39,7 +43,7 @@ import org.client.scrcpy.utils.Util;
 public class MultiActivity extends Activity {
 
     private static final String TAG = "Scrcpy";
-    private static final int SLOT_COUNT = 2;
+    private static final int SLOT_COUNT = 4;
     private static final int BASE_LOCAL_PORT = 7108;
 
     // 为了同时跑多路，画质先压低一点
@@ -50,8 +54,11 @@ public class MultiActivity extends Activity {
     // 还没拿到被控手机分辨率时，用常见的竖屏比例占位
     private static final int[] DEFAULT_REMOTE_SIZE = {1080, 2340};
 
-    // 小窗口区域占整个舞台的比例
+    // 小窗口那一列占舞台宽度的比例
     private static final float THUMB_AREA_RATIO = 0.26f;
+    // 拖动大窗口超过舞台宽度的这个比例，松手后就换边
+    private static final float DRAG_SWAP_RATIO = 0.2f;
+    private static final int HANDLE_HEIGHT_DP = 22;
 
     private static final int COLOR_FOCUS = 0xFF3D8BFF;
     private static final int COLOR_THUMB = 0xFF555555;
@@ -62,6 +69,7 @@ public class MultiActivity extends Activity {
         final int index;
         final int localPort;
         FrameLayout frame;
+        TextView handle;
         EditText addrEdit;
         SurfaceView view;
         TextView statusView;
@@ -72,6 +80,10 @@ public class MultiActivity extends Activity {
         // 0=未连接 1=连接中 2=已断开/失败
         volatile int state = 0;
         volatile boolean focused = false;
+        // 这一路是否参与布局（地址框里填了地址才算）
+        boolean active = false;
+        // 等待 Surface 就绪时的重试次数
+        int retries = 0;
         // 最近一次得到的被控手机分辨率，以及当前布局所依据的分辨率
         int[] lastSize = null;
         int laidW = 0;
@@ -85,6 +97,9 @@ public class MultiActivity extends Activity {
 
     private final Slot[] slots = new Slot[SLOT_COUNT];
     private int focusIndex = 0;
+    // 小窗口那一列是否在右边
+    private boolean thumbOnRight = true;
+    private boolean dragging = false;
 
     private FrameLayout stage;
     private LinearLayout addrPanel;
@@ -191,6 +206,49 @@ public class MultiActivity extends Activity {
         frame.addView(sv, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
+        // 拖动条：只在焦点大窗口上显示，用来拖动换边
+        TextView handle = new TextView(this);
+        handle.setText("⇆ 拖动这里换边");
+        handle.setTextColor(Color.WHITE);
+        handle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        handle.setGravity(Gravity.CENTER);
+        handle.setVisibility(View.GONE);
+        slot.handle = handle;
+        FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, dp(HANDLE_HEIGHT_DP));
+        hlp.gravity = Gravity.TOP | Gravity.START;
+        frame.addView(handle, hlp);
+        handle.setOnTouchListener(new View.OnTouchListener() {
+            private float downX;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent ev) {
+                switch (ev.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        downX = ev.getRawX();
+                        dragging = true;
+                        slot.frame.bringToFront();
+                        return true;
+                    case MotionEvent.ACTION_MOVE: {
+                        float dx = ev.getRawX() - downX;
+                        float min = -slot.frame.getLeft();
+                        float max = stage.getWidth() - slot.frame.getRight();
+                        slot.frame.setTranslationX(Math.max(min, Math.min(max, dx)));
+                        return true;
+                    }
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL: {
+                        float dx = ev.getRawX() - downX;
+                        dragging = false;
+                        finishDrag(slot, dx);
+                        return true;
+                    }
+                    default:
+                        return true;
+                }
+            }
+        });
+
         TextView status = new TextView(this);
         status.setTextColor(Color.WHITE);
         status.setBackgroundColor(0x88000000);
@@ -257,11 +315,33 @@ public class MultiActivity extends Activity {
     // ------------------------------------------------------------ 焦点和布局
 
     private void setFocus(int index) {
-        if (index < 0 || index >= SLOT_COUNT || index == focusIndex) {
+        if (index < 0 || index >= SLOT_COUNT || index == focusIndex || !slots[index].active) {
             return;
         }
         focusIndex = index;
         layoutStage();
+    }
+
+    private List<Slot> activeSlots() {
+        List<Slot> list = new ArrayList<>();
+        for (Slot slot : slots) {
+            if (slot.active) {
+                list.add(slot);
+            }
+        }
+        return list;
+    }
+
+    /** 拖动结束：拖过阈值且方向朝着小窗口那一侧就换边，否则弹回原位。 */
+    private void finishDrag(Slot slot, float dx) {
+        float threshold = stage.getWidth() * DRAG_SWAP_RATIO;
+        boolean swap = (thumbOnRight && dx > threshold) || (!thumbOnRight && dx < -threshold);
+        if (swap) {
+            thumbOnRight = !thumbOnRight;
+            layoutStage();
+        } else {
+            slot.frame.animate().translationX(0).setDuration(150).start();
+        }
     }
 
     /** 被控手机当前的屏幕分辨率（方向已经考虑旋转）；还没连上时用占位值。 */
@@ -278,80 +358,91 @@ public class MultiActivity extends Activity {
     }
 
     /**
-     * 按"一个焦点 + 其余小窗口"重新摆放所有画面。
-     * 竖屏：小窗口排在底部一行；横屏：小窗口排在右侧一列。
+     * OneStep 布局：一个焦点大窗口 + 一列小窗口（左边或右边）。
+     * 只有一台手机时，大窗口占满整个舞台。
      * 每个画面按被控手机的宽高比缩放，居中放进自己的格子，保证不变形、触控坐标准确。
      */
     private void layoutStage() {
+        if (dragging) {
+            return;
+        }
         int sw = stage.getWidth();
         int sh = stage.getHeight();
         if (sw <= 0 || sh <= 0) {
             return;
         }
-        int gap = dp(4);
-        boolean wide = sw > sh;
-        int others = SLOT_COUNT - 1;
+        List<Slot> act = activeSlots();
+        for (Slot slot : slots) {
+            slot.frame.setVisibility(slot.active ? View.VISIBLE : View.GONE);
+        }
+        if (act.isEmpty()) {
+            return;
+        }
+        Slot focus = slots[focusIndex].active ? slots[focusIndex] : act.get(0);
+        focusIndex = focus.index;
 
-        int fw;
-        int fh;
-        int tx;
-        int ty;
-        int tw;
-        int th;
-        if (wide) {
+        int n = act.size();
+        int gap = dp(4);
+        int fx = 0;
+        int fw = sw;
+        int tx = 0;
+        int tw = 0;
+        if (n > 1) {
             tw = Math.round(sw * THUMB_AREA_RATIO);
-            th = sh;
-            tx = sw - tw;
-            ty = 0;
             fw = sw - tw - gap;
-            fh = sh;
-        } else {
-            tw = sw;
-            th = Math.round(sh * THUMB_AREA_RATIO);
-            tx = 0;
-            ty = sh - th;
-            fw = sw;
-            fh = sh - th - gap;
+            if (thumbOnRight) {
+                fx = 0;
+                tx = sw - tw;
+            } else {
+                tx = 0;
+                fx = tw + gap;
+            }
         }
 
-        place(slots[focusIndex], 0, 0, fw, fh, true);
+        place(focus, fx, 0, fw, sh, true, n > 1);
 
+        int others = n - 1;
         int k = 0;
-        for (int i = 0; i < SLOT_COUNT; i++) {
-            if (i == focusIndex) {
+        for (Slot slot : act) {
+            if (slot == focus) {
                 continue;
             }
-            int bx;
-            int by;
-            int bw;
-            int bh;
-            if (wide) {
-                bw = tw;
-                bh = th / others;
-                bx = tx;
-                by = ty + k * bh;
-            } else {
-                bw = tw / others;
-                bh = th;
-                bx = tx + k * bw;
-                by = ty;
-            }
-            place(slots[i], bx, by, bw, bh, false);
+            int bh = sh / others;
+            place(slot, tx, k * bh, tw, bh, false, false);
             k++;
         }
     }
 
-    private void place(Slot slot, int bx, int by, int bw, int bh, boolean focused) {
+    private void place(Slot slot, int bx, int by, int bw, int bh, boolean focused, boolean withHandle) {
+        int pad = dp(2);
+        int handleH = withHandle ? dp(HANDLE_HEIGHT_DP) : 0;
         int[] r = remoteSize(slot);
-        float scale = Math.min((float) bw / r[0], (float) bh / r[1]);
+        int availW = Math.max(1, bw - 2 * pad);
+        int availH = Math.max(1, bh - 2 * pad - handleH);
+        float scale = Math.min((float) availW / r[0], (float) availH / r[1]);
         int w = Math.max(1, Math.round(r[0] * scale));
         int h = Math.max(1, Math.round(r[1] * scale));
 
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, h);
+        int frameW = w + 2 * pad;
+        int frameH = h + 2 * pad + handleH;
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(frameW, frameH);
         lp.gravity = Gravity.TOP | Gravity.START;
-        lp.leftMargin = bx + (bw - w) / 2;
-        lp.topMargin = by + (bh - h) / 2;
+        lp.leftMargin = bx + (bw - frameW) / 2;
+        lp.topMargin = by + (bh - frameH) / 2;
         slot.frame.setLayoutParams(lp);
+        slot.frame.setTranslationX(0);
+
+        // 画面和状态文字都让出顶部的拖动条
+        FrameLayout.LayoutParams svlp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
+        svlp.topMargin = handleH;
+        slot.view.setLayoutParams(svlp);
+        FrameLayout.LayoutParams stlp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        stlp.gravity = Gravity.TOP | Gravity.START;
+        stlp.topMargin = handleH;
+        slot.statusView.setLayoutParams(stlp);
+        slot.handle.setVisibility(withHandle ? View.VISIBLE : View.GONE);
 
         slot.focused = focused;
         slot.laidW = r[0];
@@ -363,6 +454,9 @@ public class MultiActivity extends Activity {
     private void refreshStatus() {
         boolean sizeChanged = false;
         for (Slot slot : slots) {
+            if (!slot.active) {
+                continue;
+            }
             Session s = slot.session;
             String text;
             if (s != null && s.check_socket_connection()) {
@@ -427,11 +521,19 @@ public class MultiActivity extends Activity {
         // 连接开始后收起地址框，给画面腾出空间
         setAddrPanelVisible(false);
 
+        int firstActive = -1;
         for (int i = 0; i < SLOT_COUNT; i++) {
-            if (!TextUtils.isEmpty(addrs[i])) {
-                slots[i].state = 1;
+            boolean on = !TextUtils.isEmpty(addrs[i]);
+            slots[i].active = on;
+            slots[i].retries = 0;
+            slots[i].state = on ? 1 : 0;
+            if (on && firstActive < 0) {
+                firstActive = i;
             }
         }
+        focusIndex = firstActive;
+        // 立刻按新的手机数量排版，这样各个画面的 Surface 在连接期间就能创建好
+        layoutStage();
 
         new Thread(() -> {
             // 把 server jar 从 assets 写到内部存储（只需要一次）
@@ -485,8 +587,13 @@ public class MultiActivity extends Activity {
         }
         Surface surface = slot.surface;
         if (surface == null || !surface.isValid()) {
-            Log.e(TAG, "[slot" + slot.index + "] surface not ready");
-            slot.state = 2;
+            if (slot.retries++ < 20) {
+                // Surface 还没创建好，稍等再试
+                stage.postDelayed(() -> beginSession(slot), 300);
+            } else {
+                Log.e(TAG, "[slot" + slot.index + "] surface not ready");
+                slot.state = 2;
+            }
             return;
         }
         Session session = new Session("phone" + (slot.index + 1));
