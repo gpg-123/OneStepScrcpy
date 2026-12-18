@@ -62,9 +62,10 @@ public class MultiActivity extends Activity {
     // 还没拿到被控手机分辨率时，用常见的竖屏比例占位
     private static final int[] DEFAULT_REMOTE_SIZE = {1080, 2340};
 
-    // 计算窗口大小时，主窗口/小窗口的宽高比上限（被控手机横屏时不至于把版面撑坏）
-    private static final double MAX_MAIN_ASPECT = 0.9;
-    private static final double MAX_THUMB_ASPECT = 0.75;
+    // 窗口格子的大小是固定的，只按这个竖屏比例算，和被控手机当前横竖屏无关
+    private static final double CELL_ASPECT = 1080.0 / 2340.0;
+    // 主窗口选择"横屏窗口"时，窗口按这个横屏比例排
+    private static final double LANDSCAPE_ASPECT = 2340.0 / 1080.0;
     // 拖动大窗口超过舞台宽度的这个比例，松手后就换边
     private static final float DRAG_SWAP_RATIO = 0.2f;
     private static final int HANDLE_HEIGHT_DP = 20;
@@ -125,6 +126,10 @@ public class MultiActivity extends Activity {
         // 0=未连接 1=连接中 2=已断开/失败
         volatile int state = 0;
         volatile boolean focused = false;
+        // 画面四周的黑色衬底（画面比窗口小时显示为黑边）
+        View letterbox;
+        // 这台手机作为主窗口时，是否用横屏窗口显示（由用户用按钮选择，会记住）
+        boolean landscape = false;
         // 这个窗口里是否放着一台手机
         boolean active = false;
         String addr = "";
@@ -166,6 +171,7 @@ public class MultiActivity extends Activity {
     private FrameLayout stage;
     private TextView topTitle;
     private TextView topSub;
+    private TextView orientBtn;
     private LinearLayout appRow;
     private SharedPreferences prefs;
 
@@ -192,6 +198,7 @@ public class MultiActivity extends Activity {
                     slots[i].addr = saved;
                     slots[i].serial = serial;
                     slots[i].active = true;
+                    slots[i].landscape = prefs.getBoolean("land_" + serial, false);
                     slots[i].state = 1;
                 }
             }
@@ -259,15 +266,9 @@ public class MultiActivity extends Activity {
         bar.addView(toolButton("◁", v -> sendKeyToFocus(KEY_BACK)), weightLp(1.25f));
         bar.addView(toolButton("○", v -> sendKeyToFocus(KEY_HOME)), weightLp(1.25f));
         bar.addView(toolButton("▢", v -> sendKeyToFocus(KEY_APP_SWITCH)), weightLp(1.25f));
-        TextView title = new TextView(this);
-        title.setText("One Step");
-        title.setTextColor(0xFF7A8798);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
-        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        title.setGravity(Gravity.CENTER);
-        title.setSingleLine(true);
-        bar.addView(title, weightLp(1.35f));
-        bar.addView(toolButton("⚙", v -> showMainMenu()), weightLp(0.8f));
+        orientBtn = toolButton("▯", v -> toggleMainOrientation());
+        bar.addView(orientBtn, weightLp(1.25f));
+        bar.addView(toolButton("⚙", v -> showMainMenu()), weightLp(1.0f));
         LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(60));
         barLp.bottomMargin = dp(4);
@@ -349,6 +350,13 @@ public class MultiActivity extends Activity {
                 showAddDialog(slot);
             }
         });
+
+        // 黑色衬底放在最底下：窗口大小固定，画面按手机比例缩放居中，多出来的部分就是黑边
+        View letterbox = new View(this);
+        letterbox.setBackgroundColor(Color.BLACK);
+        slot.letterbox = letterbox;
+        frame.addView(letterbox, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         SurfaceView sv = new SurfaceView(this);
         slot.view = sv;
@@ -448,7 +456,12 @@ public class MultiActivity extends Activity {
             }
         });
 
-        sv.setOnTouchListener((v, event) -> {
+        // 画面和黑边都用同一个触摸处理：小窗口点哪里都能切换，主窗口只有画面区域转发触控
+        View.OnTouchListener touch = (v, event) -> {
+            if (!slot.active) {
+                // 空窗口：交给 frame 自己的点击（添加手机）
+                return false;
+            }
             if (!slot.focused) {
                 // 小窗口：点一下切换成主窗口，长按弹出菜单，都不把触控转发给手机
                 if (event.getActionMasked() == MotionEvent.ACTION_UP) {
@@ -461,14 +474,19 @@ public class MultiActivity extends Activity {
                 }
                 return true;
             }
+            if (v != slot.view) {
+                return false;
+            }
             Session s = slot.session;
             if (s == null) {
                 return false;
             }
-            boolean landscape = getResources().getConfiguration().orientation
+            boolean controllerLandscape = getResources().getConfiguration().orientation
                     == Configuration.ORIENTATION_LANDSCAPE;
-            return s.touchevent(event, landscape, v.getWidth(), v.getHeight());
-        });
+            return s.touchevent(event, controllerLandscape, v.getWidth(), v.getHeight());
+        };
+        sv.setOnTouchListener(touch);
+        frame.setOnTouchListener(touch);
         return frame;
     }
 
@@ -530,11 +548,6 @@ public class MultiActivity extends Activity {
         return rootView.getHeight() - rootView.getPaddingTop() - rootView.getPaddingBottom();
     }
 
-    private double aspectOf(Slot slot) {
-        int[] r = remoteSize(slot);
-        return (double) r[0] / (double) r[1];
-    }
-
     private void setHeight(View v, int h) {
         ViewGroup.LayoutParams lp = v.getLayoutParams();
         if (lp != null && lp.height != h) {
@@ -576,13 +589,9 @@ public class MultiActivity extends Activity {
         int gap = dp(3);
         int handleH = dp(HANDLE_HEIGHT_DP);
 
-        double am = Math.min(MAX_MAIN_ASPECT, aspectOf(focus));
-        double at = 0.3;
-        for (Slot slot : slots) {
-            if (slot != focus) {
-                at = Math.max(at, Math.min(MAX_THUMB_ASPECT, aspectOf(slot)));
-            }
-        }
+        // 窗口格子永远按固定的竖屏比例算，不随被控手机的横竖屏变化
+        double am = CELL_ASPECT;
+        double at = CELL_ASPECT;
 
         // 总宽度 = 主窗口宽 + 间隙 + 小窗口列宽，写成关于 Hc 的一次函数后解出 Hc
         double a = am + at / 3.0;
@@ -627,7 +636,31 @@ public class MultiActivity extends Activity {
             mx = x0 + colW + gap;
         }
 
-        place(focus, mx, 0, mainCellW, hc, true);
+        // 主窗口：默认是竖屏格子；用户选了"横屏窗口"时，改成横屏形状，占满主窗口一侧的宽度
+        int mainCx = mx;
+        int mainCw = mainCellW;
+        int mainCy = 0;
+        int mainCh = hc;
+        if (focus.landscape) {
+            int margin = dp(4);
+            int areaLeft;
+            int areaRight;
+            if (thumbOnRight) {
+                areaLeft = margin;
+                areaRight = tx - gap;
+            } else {
+                areaLeft = tx + colW + gap;
+                areaRight = rw - margin;
+            }
+            int cw = Math.max(dp(120), areaRight - areaLeft);
+            int ch = (int) Math.round((cw - 2 * padF) / LANDSCAPE_ASPECT) + 2 * padF + handleH;
+            ch = Math.min(ch, hc);
+            mainCx = areaLeft;
+            mainCw = cw;
+            mainCh = ch;
+            mainCy = (hc - ch) / 2;
+        }
+        place(focus, mainCx, mainCy, mainCw, mainCh, true);
         int cellH = hc / 3;
         int k = 0;
         for (Slot slot : slots) {
@@ -639,33 +672,42 @@ public class MultiActivity extends Activity {
         }
     }
 
-    /** 把一台手机的画面按它自己的宽高比放进指定的格子里（不变形），居中。 */
+    /**
+     * 摆放一个窗口。窗口（边框）的大小就是格子的大小，固定不变；
+     * 手机画面按它自己的宽高比缩放（不变形）后居中，多出来的部分是黑边。
+     */
     private void place(Slot slot, int cx, int cy, int cw, int ch, boolean focused) {
         int pad = focused ? dp(2) : dp(1);
         int handleH = focused ? dp(HANDLE_HEIGHT_DP) : 0;
-        int[] r = remoteSize(slot);
-        int availW = Math.max(1, cw - 2 * pad);
-        int availH = Math.max(1, ch - 2 * pad - handleH);
-        float scale = Math.min((float) availW / r[0], (float) availH / r[1]);
-        int w = Math.max(1, Math.round(r[0] * scale));
-        int h = Math.max(1, Math.round(r[1] * scale));
 
-        int frameW = w + 2 * pad;
-        int frameH = h + 2 * pad + handleH;
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(frameW, frameH);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(cw, ch);
         lp.gravity = Gravity.TOP | Gravity.START;
-        lp.leftMargin = cx + (cw - frameW) / 2;
-        lp.topMargin = cy + (ch - frameH) / 2;
+        lp.leftMargin = cx;
+        lp.topMargin = cy;
         slot.frame.setLayoutParams(lp);
         slot.frame.setPadding(pad, pad, pad, pad);
         slot.frame.setTranslationX(0);
         slot.frame.setVisibility(View.VISIBLE);
 
-        // 画面、"+"、状态文字都让出顶部的拖动条
-        FrameLayout.LayoutParams svlp = new FrameLayout.LayoutParams(
+        // 窗口内部（去掉边框和拖动条）可用的区域，画面在里面缩放居中
+        int availW = Math.max(1, cw - 2 * pad);
+        int availH = Math.max(1, ch - 2 * pad - handleH);
+        int[] r = remoteSize(slot);
+        float scale = Math.min((float) availW / r[0], (float) availH / r[1]);
+        int w = Math.max(1, Math.round(r[0] * scale));
+        int h = Math.max(1, Math.round(r[1] * scale));
+
+        FrameLayout.LayoutParams lblp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
-        svlp.topMargin = handleH;
+        lblp.topMargin = handleH;
+        slot.letterbox.setLayoutParams(lblp);
+
+        FrameLayout.LayoutParams svlp = new FrameLayout.LayoutParams(w, h);
+        svlp.gravity = Gravity.TOP | Gravity.START;
+        svlp.leftMargin = (availW - w) / 2;
+        svlp.topMargin = handleH + (availH - h) / 2;
         slot.view.setLayoutParams(svlp);
+
         FrameLayout.LayoutParams pllp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
         pllp.topMargin = handleH;
@@ -676,6 +718,7 @@ public class MultiActivity extends Activity {
         stlp.topMargin = handleH;
         slot.statusView.setLayoutParams(stlp);
 
+        slot.letterbox.setVisibility(slot.active ? View.VISIBLE : View.GONE);
         slot.view.setVisibility(slot.active ? View.VISIBLE : View.GONE);
         slot.plus.setVisibility(slot.active ? View.GONE : View.VISIBLE);
         slot.statusView.setVisibility(slot.active ? View.VISIBLE : View.GONE);
@@ -732,8 +775,25 @@ public class MultiActivity extends Activity {
         return "连接中…";
     }
 
+    /** 主窗口在"竖屏窗口"和"横屏窗口"之间切换，每台手机各自记住自己的选择。 */
+    private void toggleMainOrientation() {
+        Slot f = slots[focusIndex];
+        if (!f.active) {
+            toast("先点窗口里的 + 添加一台手机");
+            return;
+        }
+        f.landscape = !f.landscape;
+        if (f.serial != null) {
+            prefs.edit().putBoolean("land_" + f.serial, f.landscape).apply();
+        }
+        layoutStage();
+        refreshTopBar();
+        toast(f.landscape ? "主窗口：横屏窗口" : "主窗口：竖屏窗口");
+    }
+
     private void refreshTopBar() {
         Slot f = slots[focusIndex];
+        orientBtn.setText(f.active && f.landscape ? "▭" : "▯");
         if (!f.active) {
             topTitle.setText("还没有连接手机");
             topSub.setText("点击下方窗口里的 + 添加手机");
@@ -1027,6 +1087,7 @@ public class MultiActivity extends Activity {
         slot.addr = addr;
         slot.serial = serial;
         slot.active = true;
+        slot.landscape = prefs.getBoolean("land_" + serial, false);
         slot.state = 1;
         slot.retries = 0;
         slot.lastSize = null;
@@ -1055,6 +1116,7 @@ public class MultiActivity extends Activity {
                     "multi-cleanup").start();
         }
         slot.active = false;
+        slot.landscape = false;
         slot.state = 0;
         slot.addr = "";
         slot.serial = null;
