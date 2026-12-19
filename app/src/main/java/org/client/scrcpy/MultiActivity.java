@@ -3,6 +3,7 @@ package org.client.scrcpy;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
+import android.content.ContentValues;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.content.pm.ApplicationInfo;
@@ -17,15 +18,24 @@ import android.graphics.drawable.AdaptiveIconDrawable;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.Color;
+import android.graphics.DashPathEffect;
 import android.graphics.Matrix;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
 import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.location.Address;
+import android.location.Geocoder;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Build;
+import android.os.Environment;
 import android.os.SystemClock;
+import android.provider.MediaStore;
 import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
@@ -64,6 +74,10 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.Inet4Address;
@@ -108,7 +122,8 @@ import java.util.regex.Pattern;
 public class MultiActivity extends Activity {
 
     private static final String TAG = "Scrcpy";
-    private static final int SLOT_COUNT = 4;
+    // 最多同时放多少台手机。主窗口 1 个，其余在侧边列里，超过 3 个时侧边列可以上下滚动。
+    private static final int SLOT_COUNT = 12;
     private static final int BASE_LOCAL_PORT = 7108;
 
     // 为了同时跑多路，画质先压低一点
@@ -146,6 +161,8 @@ public class MultiActivity extends Activity {
     private static final int COLOR_LINE = 0xFFD5D0C7;
 
     private static final String PREFS = "multi_prefs";
+    // 定位信息读取比较慢，间隔拉长一些
+    private static final long LOCATION_REFRESH_MS = 90_000;
 
     // 应用图标：失败后至少隔这么久才会重试；太大的安装包不拉（流量和时间都不划算）
     private static final long ICON_RETRY_MS = 60_000;
@@ -219,12 +236,262 @@ public class MultiActivity extends Activity {
             {"com.miHoYo.Yuanshen", "原神"},
     };
 
+
+    /** 工具栏图标：全部用代码画出来，比文字符号更清晰，大小颜色统一。 */
+    private static class IconButton extends View {
+        static final int BACK = 0;
+        static final int HOME = 1;
+        static final int RECENTS = 2;
+        static final int VOL_UP = 3;
+        static final int VOL_DOWN = 4;
+        static final int ROTATE = 5;
+        static final int SHOT = 6;
+        static final int REBOOT = 7;
+        static final int SETTINGS = 8;
+
+        private final int type;
+        private final int color;
+        private final float density;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+        private final RectF rect = new RectF();
+        private String badge = "";
+
+        IconButton(Context context, int type, int color) {
+            super(context);
+            this.type = type;
+            this.color = color;
+            this.density = context.getResources().getDisplayMetrics().density;
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeJoin(Paint.Join.ROUND);
+            textPaint.setTextAlign(Paint.Align.CENTER);
+            textPaint.setTypeface(Typeface.DEFAULT_BOLD);
+        }
+
+        void setBadge(String text) {
+            if (!text.equals(badge)) {
+                badge = text;
+                invalidate();
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            float cx = w / 2f;
+            float cy = h / 2f;
+            float s = Math.min(w, h) * 0.27f;
+            paint.setStrokeWidth(Math.max(2f, density * 2.1f));
+            paint.setColor(color);
+            switch (type) {
+                case BACK:
+                    path.reset();
+                    path.moveTo(cx + s * 0.7f, cy - s);
+                    path.lineTo(cx - s * 0.8f, cy);
+                    path.lineTo(cx + s * 0.7f, cy + s);
+                    path.close();
+                    canvas.drawPath(path, paint);
+                    break;
+                case HOME:
+                    canvas.drawCircle(cx, cy, s, paint);
+                    break;
+                case RECENTS:
+                    rect.set(cx - s, cy - s, cx + s, cy + s);
+                    canvas.drawRoundRect(rect, s * 0.35f, s * 0.35f, paint);
+                    break;
+                case VOL_UP:
+                case VOL_DOWN:
+                    path.reset();
+                    path.moveTo(cx - s, cy - s * 0.4f);
+                    path.lineTo(cx - s * 0.5f, cy - s * 0.4f);
+                    path.lineTo(cx + s * 0.05f, cy - s * 0.9f);
+                    path.lineTo(cx + s * 0.05f, cy + s * 0.9f);
+                    path.lineTo(cx - s * 0.5f, cy + s * 0.4f);
+                    path.lineTo(cx - s, cy + s * 0.4f);
+                    path.close();
+                    canvas.drawPath(path, paint);
+                    rect.set(cx - s * 0.35f, cy - s * 0.55f, cx + s * 0.75f, cy + s * 0.55f);
+                    canvas.drawArc(rect, -45, 90, false, paint);
+                    if (type == VOL_UP) {
+                        rect.set(cx - s * 0.55f, cy - s * 0.95f, cx + s * 1.15f, cy + s * 0.95f);
+                        canvas.drawArc(rect, -45, 90, false, paint);
+                    }
+                    break;
+                case ROTATE: {
+                    rect.set(cx - s, cy - s, cx + s, cy + s);
+                    canvas.drawArc(rect, -50, 280, false, paint);
+                    double end = Math.toRadians(230);
+                    float ex = cx + s * (float) Math.cos(end);
+                    float ey = cy + s * (float) Math.sin(end);
+                    float tx = (float) -Math.sin(end);
+                    float ty = (float) Math.cos(end);
+                    float nx = (float) Math.cos(end);
+                    float ny = (float) Math.sin(end);
+                    float a = s * 0.6f;
+                    canvas.drawLine(ex, ey, ex - tx * a + nx * a * 0.8f, ey - ty * a + ny * a * 0.8f, paint);
+                    canvas.drawLine(ex, ey, ex - tx * a - nx * a * 0.8f, ey - ty * a - ny * a * 0.8f, paint);
+                    if (!badge.isEmpty()) {
+                        textPaint.setColor(color);
+                        textPaint.setTextSize(s * 0.95f);
+                        canvas.drawText(badge, cx, cy + textPaint.getTextSize() * 0.35f, textPaint);
+                    }
+                    break;
+                }
+                case SHOT: {
+                    float c = s * 0.55f;
+                    canvas.drawLine(cx - s, cy - s, cx - s + c, cy - s, paint);
+                    canvas.drawLine(cx - s, cy - s, cx - s, cy - s + c, paint);
+                    canvas.drawLine(cx + s, cy - s, cx + s - c, cy - s, paint);
+                    canvas.drawLine(cx + s, cy - s, cx + s, cy - s + c, paint);
+                    canvas.drawLine(cx - s, cy + s, cx - s + c, cy + s, paint);
+                    canvas.drawLine(cx - s, cy + s, cx - s, cy + s - c, paint);
+                    canvas.drawLine(cx + s, cy + s, cx + s - c, cy + s, paint);
+                    canvas.drawLine(cx + s, cy + s, cx + s, cy + s - c, paint);
+                    paint.setStyle(Paint.Style.FILL);
+                    canvas.drawCircle(cx, cy, s * 0.28f, paint);
+                    paint.setStyle(Paint.Style.STROKE);
+                    break;
+                }
+                case REBOOT:
+                    rect.set(cx - s, cy - s * 0.9f, cx + s, cy + s * 1.1f);
+                    canvas.drawArc(rect, -60, 300, false, paint);
+                    canvas.drawLine(cx, cy - s * 1.15f, cx, cy - s * 0.1f, paint);
+                    break;
+                case SETTINGS:
+                    canvas.drawCircle(cx, cy, s * 0.78f, paint);
+                    canvas.drawCircle(cx, cy, s * 0.3f, paint);
+                    for (int i = 0; i < 8; i++) {
+                        canvas.save();
+                        canvas.rotate(i * 45f, cx, cy);
+                        canvas.drawLine(cx, cy - s * 0.78f, cx, cy - s * 1.1f, paint);
+                        canvas.restore();
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+
+    /** 空窗口里的虚线框和加号。 */
+    private static class PlusView extends View {
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint dash = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint plus = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF box = new RectF();
+        private final float density;
+
+        PlusView(Context context) {
+            super(context);
+            density = context.getResources().getDisplayMetrics().density;
+            fill.setColor(COLOR_EMPTY);
+            dash.setStyle(Paint.Style.STROKE);
+            dash.setColor(0xFFB9B2A6);
+            dash.setStrokeWidth(density * 1.5f);
+            dash.setPathEffect(new DashPathEffect(new float[]{density * 6f, density * 5f}, 0f));
+            plus.setStyle(Paint.Style.STROKE);
+            plus.setColor(0xFF9A9388);
+            plus.setStrokeCap(Paint.Cap.ROUND);
+            plus.setStrokeWidth(density * 2.6f);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            float inset = density * 3f;
+            box.set(inset, inset, w - inset, h - inset);
+            canvas.drawRoundRect(box, density * 12f, density * 12f, fill);
+            canvas.drawRoundRect(box, density * 12f, density * 12f, dash);
+            float arm = Math.max(density * 8f, Math.min(density * 22f, Math.min(w, h) * 0.13f));
+            canvas.drawLine(w / 2f - arm, h / 2f, w / 2f + arm, h / 2f, plus);
+            canvas.drawLine(w / 2f, h / 2f - arm, w / 2f, h / 2f + arm, plus);
+        }
+    }
+
+    /** 侧边小窗口列的滚动条：窗口超过 3 个时出现，按住上下拖动来滚动列表。 */
+    private static class ThumbScrollBar extends View {
+        interface Listener {
+            void onScroll(float scrollY);
+        }
+
+        private final Paint track = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint thumb = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint edge = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF box = new RectF();
+        private final float density;
+        private float viewH = 1f;
+        private float contentH = 1f;
+        private float scrollY = 0f;
+        private Listener listener;
+
+        ThumbScrollBar(Context context) {
+            super(context);
+            density = context.getResources().getDisplayMetrics().density;
+            track.setColor(0x33000000);
+            thumb.setColor(0xE6FFFFFF);
+            edge.setStyle(Paint.Style.STROKE);
+            edge.setStrokeWidth(density);
+            edge.setColor(0x66000000);
+        }
+
+        void setListener(Listener l) {
+            listener = l;
+        }
+
+        void setMetrics(float viewH, float contentH, float scrollY) {
+            this.viewH = Math.max(1f, viewH);
+            this.contentH = Math.max(1f, contentH);
+            this.scrollY = scrollY;
+            invalidate();
+        }
+
+        private float thumbLength() {
+            float len = getHeight() * viewH / contentH;
+            return Math.min(getHeight(), Math.max(density * 36f, len));
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            float r = w / 2f;
+            box.set(w * 0.3f, 0, w * 0.7f, h);
+            canvas.drawRoundRect(box, r, r, track);
+            float maxScroll = Math.max(1f, contentH - viewH);
+            float len = thumbLength();
+            float top = (scrollY / maxScroll) * (h - len);
+            box.set(w * 0.12f, top, w * 0.88f, top + len);
+            canvas.drawRoundRect(box, r, r, thumb);
+            canvas.drawRoundRect(box, r, r, edge);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent ev) {
+            if (contentH <= viewH || getHeight() <= 0) return false;
+            int action = ev.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN && getParent() != null) {
+                getParent().requestDisallowInterceptTouchEvent(true);
+            }
+            if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE) {
+                float len = thumbLength();
+                float room = Math.max(1f, getHeight() - len);
+                float frac = Math.max(0f, Math.min(1f, (ev.getY() - len / 2f) / room));
+                if (listener != null) listener.onScroll(frac * (contentH - viewH));
+            }
+            return true;
+        }
+    }
+
     private static class Slot {
         final int index;
         final int localPort;
         FrameLayout frame;
         TextView handle;
-        TextView plus;
+        View plus;
         TextureView view;
         TextView statusView;
         volatile Surface surface;
@@ -257,6 +524,16 @@ public class MultiActivity extends Activity {
         float[] thumbnailGesture;
         volatile long infoTime = 0;
         volatile boolean infoLoading = false;
+        // 状态栏摘要：运存、内存（存储）、定位等，由后台线程读取
+        volatile String statRam = "";
+        volatile String statStorage = "";
+        volatile String statUptime = "";
+        volatile String statIp = "";
+        volatile String statBattery = "";
+        volatile String statLocation = "";
+        volatile String statCoords = "";
+        volatile long locTime = 0;
+        volatile boolean locLoading = false;
 
         Slot(int index) {
             this.index = index;
@@ -269,6 +546,13 @@ public class MultiActivity extends Activity {
     // 小窗口那一列是否在右边
     private boolean thumbOnRight = true;
     private boolean dragging = false;
+    // 侧边小窗口列：当前列里的窗口、每格高度、滚动位置（超过 3 个窗口时可上下滚动）
+    private final List<Slot> columnSlots = new ArrayList<>();
+    private int thumbCellH = 0;
+    private int thumbViewH = 0;
+    private int thumbContentH = 0;
+    private float thumbScrollY = 0f;
+    private ThumbScrollBar thumbBar;
     private boolean autoStarted = false;
     private boolean jarReady = false;
 
@@ -294,7 +578,8 @@ public class MultiActivity extends Activity {
     private FrameLayout stage;
     private TextView topTitle;
     private TextView topSub;
-    private TextView orientBtn;
+    private IconButton orientBtn;
+    private HorizontalScrollView toolScroll;
     private int infoCellIndex = 0;
     private LinearLayout appRow;
     private SharedPreferences prefs;
@@ -365,7 +650,8 @@ public class MultiActivity extends Activity {
                 if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
                     downX = ev.getX();
                     downY = ev.getY();
-                    trackingSwipe = true;
+                    // 从按键栏（或放不下的常用应用行）上开始的左右滑动，留给它们自己滚动，不翻页
+                    trackingSwipe = !startsOnHorizontalScroller(ev);
                     return false;
                 }
                 if (ev.getActionMasked() == MotionEvent.ACTION_MOVE && trackingSwipe) {
@@ -429,7 +715,7 @@ public class MultiActivity extends Activity {
         topTitle.setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD);
         topSub = new TextView(this);
         topSub.setTextColor(COLOR_MUTED);
-        topSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        topSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         topSub.setSingleLine(true);
         topSub.setEllipsize(android.text.TextUtils.TruncateAt.END);
         TextView tapHint = new TextView(this);
@@ -448,35 +734,39 @@ public class MultiActivity extends Activity {
         cardLp.bottomMargin = dp(4);
         front.addView(card, cardLp);
 
-        // 2. 实体按键栏：七个功能键均分空间，设置键固定在右侧。
+        // 2. 实体按键栏：功能键可以左右滑动（放不下的藏在右边），设置键固定在最右侧。
         LinearLayout bar = new LinearLayout(this);
         toolBar = bar;
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setPadding(dp(4), dp(3), dp(4), dp(3));
         bar.setBackground(outlinedBg(0xFFE3DED5, 0xFFCEC7BC));
+        HorizontalScrollView keyScroll = new HorizontalScrollView(this);
+        toolScroll = keyScroll;
+        keyScroll.setHorizontalScrollBarEnabled(false);
+        keyScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        keyScroll.setHorizontalFadingEdgeEnabled(true);
+        keyScroll.setFadingEdgeLength(dp(24));
         LinearLayout keyRow = new LinearLayout(this);
         keyRow.setOrientation(LinearLayout.HORIZONTAL);
         keyRow.setGravity(Gravity.CENTER_VERTICAL);
-        keyRow.setWeightSum(7f);
-        keyRow.addView(toolButton("◁", v -> sendKeyToFocus(KEY_BACK)), weightLp(1f));
-        keyRow.addView(toolButton("○", v -> sendKeyToFocus(KEY_HOME)), weightLp(1f));
-        keyRow.addView(toolButton("▢", v -> sendKeyToFocus(KEY_APP_SWITCH)), weightLp(1f));
-        keyRow.addView(toolButton("＋", v -> sendKeyToFocus(24)), weightLp(1f)); // 音量+
-        keyRow.addView(toolButton("－", v -> sendKeyToFocus(25)), weightLp(1f)); // 音量-
-        orientBtn = toolButton("↻0°", v -> rotateMainContent());
-        orientBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
-        keyRow.addView(orientBtn, weightLp(1f));
-        TextView rebootButton = toolButton("⟳", v -> rebootFocusDevice());
-        rebootButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 27);
-        keyRow.addView(rebootButton, weightLp(1f));
-        bar.addView(keyRow, new LinearLayout.LayoutParams(0,
+        keyRow.addView(iconButton(IconButton.BACK, v -> sendKeyToFocus(KEY_BACK)), keyLp());
+        keyRow.addView(iconButton(IconButton.HOME, v -> sendKeyToFocus(KEY_HOME)), keyLp());
+        keyRow.addView(iconButton(IconButton.RECENTS, v -> sendKeyToFocus(KEY_APP_SWITCH)), keyLp());
+        keyRow.addView(iconButton(IconButton.VOL_UP, v -> sendKeyToFocus(24)), keyLp());
+        keyRow.addView(iconButton(IconButton.VOL_DOWN, v -> sendKeyToFocus(25)), keyLp());
+        orientBtn = iconButton(IconButton.ROTATE, v -> rotateMainContent());
+        keyRow.addView(orientBtn, keyLp());
+        keyRow.addView(iconButton(IconButton.SHOT, v -> screenshotFocus()), keyLp());
+        keyRow.addView(iconButton(IconButton.REBOOT, v -> rebootFocusDevice()), keyLp());
+        keyScroll.addView(keyRow, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        bar.addView(keyScroll, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.MATCH_PARENT, 1f));
-        TextView settingsButton = toolButton("⚙", v -> showMainMenu());
-        settingsButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21);
-        LinearLayout.LayoutParams settingsLp = new LinearLayout.LayoutParams(dp(42),
+        IconButton settingsButton = iconButton(IconButton.SETTINGS, v -> showMainMenu());
+        LinearLayout.LayoutParams settingsLp = new LinearLayout.LayoutParams(dp(50),
                 LinearLayout.LayoutParams.MATCH_PARENT);
-        settingsLp.setMargins(dp(2), dp(1), dp(1), dp(2));
+        settingsLp.setMargins(dp(4), dp(3), dp(1), dp(3));
         bar.addView(settingsButton, settingsLp);
         LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(60));
@@ -529,7 +819,12 @@ public class MultiActivity extends Activity {
         LinearLayout.LayoutParams gridLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
         gridLp.topMargin = dp(4);
-        infoBack.addView(infoGrid, gridLp);
+        ScrollView infoScroll = new ScrollView(this);
+        infoScroll.setVerticalScrollBarEnabled(false);
+        infoScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        infoScroll.addView(infoGrid, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        infoBack.addView(infoScroll, gridLp);
         top.addView(infoBack, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
@@ -538,9 +833,15 @@ public class MultiActivity extends Activity {
 
         // 4. 舞台
         stage = new FrameLayout(this);
-        stage.setClipChildren(false);
-        stage.setClipToPadding(false);
+        // 小窗口列滚动时，滚出舞台范围的窗口要被裁掉，所以必须裁剪子视图
+        stage.setClipChildren(true);
+        stage.setClipToPadding(true);
         for (int i = 0; i < SLOT_COUNT; i++) stage.addView(buildSlotView(slots[i]));
+        thumbBar = new ThumbScrollBar(this);
+        thumbBar.setElevation(dp(12));
+        thumbBar.setVisibility(View.GONE);
+        thumbBar.setListener(this::onThumbScroll);
+        stage.addView(thumbBar, new FrameLayout.LayoutParams(dp(12), dp(100)));
         root.addView(stage, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(300)));
 
@@ -585,6 +886,37 @@ public class MultiActivity extends Activity {
         return lp;
     }
 
+    private StateListDrawable buttonBackground() {
+        StateListDrawable bg = new StateListDrawable();
+        GradientDrawable pressed = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM, new int[]{0xFFD8D1C6, 0xFFC9C1B5});
+        pressed.setCornerRadius(dp(12));
+        pressed.setStroke(dp(1), 0xFFB8AFA2);
+        GradientDrawable normal = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM, new int[]{0xFFFFFEFC, 0xFFE4DED3});
+        normal.setCornerRadius(dp(12));
+        normal.setStroke(dp(1), 0xFFC8BFB2);
+        bg.addState(new int[]{android.R.attr.state_pressed}, pressed);
+        bg.addState(new int[]{}, normal);
+        return bg;
+    }
+
+    private IconButton iconButton(int type, View.OnClickListener listener) {
+        IconButton b = new IconButton(this, type, COLOR_INK);
+        b.setBackground(buttonBackground());
+        b.setElevation(dp(2));
+        b.setTranslationZ(dp(1));
+        b.setOnClickListener(listener);
+        return b;
+    }
+
+    private LinearLayout.LayoutParams keyLp() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(52),
+                LinearLayout.LayoutParams.MATCH_PARENT);
+        lp.setMargins(dp(3), dp(3), dp(3), dp(4));
+        return lp;
+    }
+
     private TextView toolButton(String text, View.OnClickListener listener) {
         TextView tv = new TextView(this);
         tv.setText(text);
@@ -618,6 +950,8 @@ public class MultiActivity extends Activity {
         frame.setPadding(dp(2), dp(2), dp(2), dp(2));
         frame.setBackground(roundedBg(COLOR_THUMB));
         frame.setElevation(dp(1));
+        // 圆角裁切：画面和黑边都跟着窗口的圆角走，不会从圆角里露出直角
+        roundClip(frame, dp(13));
         slot.frame = frame;
         // 窗口里还没有手机时，点一下就是添加手机
         frame.setOnClickListener(v -> {
@@ -638,13 +972,8 @@ public class MultiActivity extends Activity {
         frame.addView(sv, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // 空窗口的"+"
-        TextView plus = new TextView(this);
-        plus.setText("+");
-        plus.setTextColor(0xFF8A8176);
-        plus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 44);
-        plus.setGravity(Gravity.CENTER);
-        plus.setBackground(roundedBg(COLOR_EMPTY));
+        // 空窗口：虚线框加号，点一下添加手机
+        PlusView plus = new PlusView(this);
         slot.plus = plus;
         frame.addView(plus, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
@@ -1065,15 +1394,36 @@ public class MultiActivity extends Activity {
         }
 
         place(focus, mx, 0, mainCellW, hc, true);
+
+        // 侧边小窗口列：先放已经连接的手机，再放空窗口（点"+"添加）。
+        // 一屏固定显示 3 个格子；超过 3 个时，用旁边的滚动条上下滚动，还能继续添加。
         int cellH = hc / 3;
+        columnSlots.clear();
+        for (Slot other : slots) {
+            if (other != focus && other.active) columnSlots.add(other);
+        }
+        int wanted = Math.max(3, columnSlots.size() + 1);
+        for (Slot other : slots) {
+            if (columnSlots.size() >= wanted) break;
+            if (other != focus && !other.active) columnSlots.add(other);
+        }
+        thumbCellH = cellH;
+        thumbViewH = hc;
+        thumbContentH = columnSlots.size() * cellH;
+        float maxScroll = Math.max(0, thumbContentH - thumbViewH);
+        thumbScrollY = Math.max(0f, Math.min(maxScroll, thumbScrollY));
         int k = 0;
-        for (Slot slot : slots) {
-            if (slot == focus) {
-                continue;
-            }
-            place(slot, tx, k * cellH, colW, cellH, false);
+        for (Slot other : columnSlots) {
+            place(other, tx, k * cellH - Math.round(thumbScrollY), colW, cellH, false);
             k++;
         }
+        for (Slot other : slots) {
+            if (other != focus && !columnSlots.contains(other)) {
+                other.frame.setVisibility(View.GONE);
+                other.focused = false;
+            }
+        }
+        updateThumbBar(tx, colW, hc);
 
         // Android 10+ may interpret a horizontal swipe starting at the screen
         // edge as the system Back gesture before the remote device receives it.
@@ -1089,6 +1439,36 @@ public class MultiActivity extends Activity {
                 }
             }
         }
+    }
+
+    /** 滚动条在小窗口列最外侧的边上，只有窗口超过 3 个时才显示。 */
+    private void updateThumbBar(int tx, int colW, int hc) {
+        boolean needed = thumbContentH > thumbViewH + 1;
+        thumbBar.setVisibility(needed ? View.VISIBLE : View.GONE);
+        if (!needed) return;
+        int barW = dp(12);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(barW, hc);
+        lp.gravity = Gravity.TOP | Gravity.START;
+        lp.leftMargin = thumbOnRight ? tx + colW - barW - dp(1) : tx + dp(1);
+        lp.topMargin = 0;
+        thumbBar.setLayoutParams(lp);
+        thumbBar.setMetrics(thumbViewH, thumbContentH, thumbScrollY);
+    }
+
+    /** 拖动滚动条：只移动小窗口列里窗口的位置，不重新计算整个布局，所以很流畅。 */
+    private void onThumbScroll(float scrollY) {
+        thumbScrollY = scrollY;
+        int k = 0;
+        for (Slot other : columnSlots) {
+            ViewGroup.LayoutParams raw = other.frame.getLayoutParams();
+            if (raw instanceof FrameLayout.LayoutParams) {
+                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) raw;
+                lp.topMargin = k * thumbCellH - Math.round(thumbScrollY);
+                other.frame.setLayoutParams(lp);
+            }
+            k++;
+        }
+        thumbBar.setMetrics(thumbViewH, thumbContentH, thumbScrollY);
     }
 
     /**
@@ -1146,7 +1526,6 @@ public class MultiActivity extends Activity {
         slot.laidH = r[1];
         slot.frame.setBackground(roundedBg(focused ? COLOR_FOCUS : COLOR_THUMB));
         slot.frame.setElevation(dp(focused ? 2 : 1));
-        slot.plus.setTextSize(TypedValue.COMPLEX_UNIT_SP, focused ? 64 : 36);
         slot.statusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, focused ? 12 : 10);
     }
 
@@ -1193,6 +1572,13 @@ public class MultiActivity extends Activity {
                     && (slot.infoTime == 0 || SystemClock.elapsedRealtime() - slot.infoTime > INFO_REFRESH_MS)) {
                 fetchInfo(slot);
             }
+        }
+
+        Slot locSlot = slots[focusIndex];
+        if (locSlot.active && isConnected(locSlot) && !locSlot.locLoading
+                && (locSlot.locTime == 0
+                || SystemClock.elapsedRealtime() - locSlot.locTime > LOCATION_REFRESH_MS)) {
+            fetchLocation(locSlot);
         }
 
         // 主窗口手机刚连上（或重连）时，重新刷新一次常用应用：本地已有的图标立刻显示，缺的开始后台拉取
@@ -1249,6 +1635,24 @@ public class MultiActivity extends Activity {
     }
 
     /** 顶部区域通过水平滑动切换摘要页和设备参数页。 */
+    private boolean isInside(View v, MotionEvent ev) {
+        if (v == null || v.getVisibility() != View.VISIBLE) return false;
+        int[] loc = new int[2];
+        v.getLocationOnScreen(loc);
+        return ev.getRawX() >= loc[0] && ev.getRawX() <= loc[0] + v.getWidth()
+                && ev.getRawY() >= loc[1] && ev.getRawY() <= loc[1] + v.getHeight();
+    }
+
+    /** 触摸是否从一个能左右滚动的行里开始：按键栏、或内容超出宽度的常用应用行。 */
+    private boolean startsOnHorizontalScroller(MotionEvent ev) {
+        if (isInside(toolScroll, ev)
+                && (toolScroll.canScrollHorizontally(1) || toolScroll.canScrollHorizontally(-1))) {
+            return true;
+        }
+        return isInside(appsScroll, ev)
+                && (appsScroll.canScrollHorizontally(1) || appsScroll.canScrollHorizontally(-1));
+    }
+
     private void showInfoPage(final boolean showDetails) {
         if (topPanel == null || !slots[focusIndex].active || showDetails == infoFlipped) return;
         infoFlipped = showDetails;
@@ -1289,7 +1693,7 @@ public class MultiActivity extends Activity {
     private void refreshTopBar() {
         if (topTitle == null || topSub == null || orientBtn == null) return;
         Slot f = slots[focusIndex];
-        orientBtn.setText("↻" + (f.active ? f.rotation : 0) + "°");
+        orientBtn.setBadge(f.active && f.rotation != 0 ? String.valueOf(f.rotation) : "");
         if (!f.active) {
             resetInfoCardFace();
             refreshInfoGrid(f);
@@ -1297,30 +1701,75 @@ public class MultiActivity extends Activity {
             topSub.setText("点击下方窗口里的 + 添加手机");
             return;
         }
-        topTitle.setText(!TextUtils.isEmpty(f.infoTitle) ? f.infoTitle : f.addr);
-        StringBuilder sub = new StringBuilder(stateText(f));
-        if (!TextUtils.isEmpty(f.infoSub)) {
-            sub.append(" · ").append(f.infoSub);
-        }
-        if (f.lastSize != null) {
-            sub.append(" · ").append(f.lastSize[0]).append("×").append(f.lastSize[1]);
-        }
-        topSub.setText(sub.toString());
+        topTitle.setText(titleWithDot(f));
+        topSub.setText(statsLine(f));
         refreshInfoGrid(f);
+    }
+
+    /** 标题前面的小圆点表示连接状态：绿色已连接，橙色连接中，红色断开或失败。 */
+    private CharSequence titleWithDot(Slot f) {
+        int dotColor;
+        if (isConnected(f)) dotColor = 0xFF2FA84F;
+        else if (f.state == 2) dotColor = 0xFFD64545;
+        else dotColor = 0xFFE69A1A;
+        String name = slotTitle(f);
+        boolean connected = isConnected(f);
+        String suffix = connected ? "" : "   " + stateText(f);
+        android.text.SpannableStringBuilder sb = new android.text.SpannableStringBuilder("● " + name + suffix);
+        sb.setSpan(new android.text.style.ForegroundColorSpan(dotColor), 0, 1,
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.setSpan(new android.text.style.RelativeSizeSpan(0.8f), 0, 1,
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        if (!connected) {
+            int start = 2 + name.length();
+            sb.setSpan(new android.text.style.ForegroundColorSpan(COLOR_MUTED), start, sb.length(),
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            sb.setSpan(new android.text.style.RelativeSizeSpan(0.7f), start, sb.length(),
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        return sb;
+    }
+
+    /** 信息栏第二行：电量、运存、内存（存储）、定位。 */
+    private String statsLine(Slot f) {
+        List<String> parts = new ArrayList<>();
+        if (!TextUtils.isEmpty(f.statBattery)) parts.add("电量 " + f.statBattery);
+        if (!TextUtils.isEmpty(f.statRam)) parts.add("运存 " + f.statRam);
+        if (!TextUtils.isEmpty(f.statStorage)) parts.add("内存 " + f.statStorage);
+        if (!TextUtils.isEmpty(f.statLocation)) parts.add("定位 " + f.statLocation);
+        if (parts.isEmpty()) {
+            return isConnected(f) ? "正在读取设备信息…" : "等待连接…";
+        }
+        return TextUtils.join("  ·  ", parts);
+    }
+
+    private List<String[]> composeInfoItems(Slot slot) {
+        List<String[]> list = new ArrayList<>();
+        if (slot.infoItems != null) {
+            for (String[] row : slot.infoItems) list.add(row);
+        }
+        if (list.isEmpty()) return list;
+        if (!TextUtils.isEmpty(slot.statRam)) list.add(new String[]{"运存（已用 / 总量）", slot.statRam});
+        if (!TextUtils.isEmpty(slot.statStorage)) list.add(new String[]{"内存（已用 / 总量）", slot.statStorage});
+        list.add(new String[]{"定位", TextUtils.isEmpty(slot.statLocation) ? "正在读取…" : slot.statLocation});
+        if (!TextUtils.isEmpty(slot.statCoords)) list.add(new String[]{"坐标", slot.statCoords});
+        if (!TextUtils.isEmpty(slot.statUptime)) list.add(new String[]{"已运行", slot.statUptime});
+        if (!TextUtils.isEmpty(slot.statIp)) list.add(new String[]{"局域网 IP", slot.statIp});
+        return list;
     }
 
     private void refreshInfoGrid(Slot slot) {
         if (infoGrid == null) return;
         infoGrid.removeAllViews();
         infoCellIndex = 0;
-        String[][] items = slot.infoItems;
-        if (items == null || items.length == 0) {
+        List<String[]> items = composeInfoItems(slot);
+        if (items.isEmpty()) {
             addInfoGridCellRow("状态", slot.active ? "正在读取设备参数…" : "请先添加一台手机", "提示", "左滑查看详细信息");
             return;
         }
-        for (int i = 0; i < items.length; i += 2) {
-            String[] left = items[i];
-            String[] right = i + 1 < items.length ? items[i + 1] : new String[]{"", ""};
+        for (int i = 0; i < items.size(); i += 2) {
+            String[] left = items.get(i);
+            String[] right = i + 1 < items.size() ? items.get(i + 1) : new String[]{"", ""};
             addInfoGridCellRow(left[0], left[1], right[0], right[1]);
         }
     }
@@ -1329,7 +1778,7 @@ public class MultiActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(40));
         rowLp.bottomMargin = dp(3);
         infoGrid.addView(row, rowLp);
         row.addView(infoGridCell(l1, v1), new LinearLayout.LayoutParams(0,
@@ -1397,6 +1846,12 @@ public class MultiActivity extends Activity {
                         catch (Exception ignored) { }
                     }
                 }
+                // 运存、内存（存储）、运行时间、局域网 IP：一条命令一次读完
+                String extras = AdbHelper.adbCmd(App.mContext, "-s", serial, "shell",
+                        "cat /proc/meminfo; echo @@SEP; df /data; echo @@SEP; cat /proc/uptime; "
+                                + "echo @@SEP; ip -4 addr show wlan0");
+                parseExtraStats(slot, extras == null ? "" : extras);
+                slot.statBattery = "未知".equals(level) ? "" : level;
                 if (!TextUtils.isEmpty(model)) {
                     slot.infoTitle = model;
                     prefs.edit().putString("name_" + serial, model).apply();
@@ -1437,6 +1892,123 @@ public class MultiActivity extends Activity {
         }, "phone-info-" + slot.index).start();
     }
 
+    private static long firstNumber(String text) {
+        Matcher m = Pattern.compile("(\\d+)").matcher(text);
+        return m.find() ? Long.parseLong(m.group(1)) : 0L;
+    }
+
+    private static String gbText(long kb) {
+        return String.format(Locale.US, "%.1f", kb / 1048576.0);
+    }
+
+    private static String gbWhole(long kb) {
+        return String.valueOf(Math.round(kb / 1048576.0));
+    }
+
+    /** 解析 meminfo / df / uptime / ip 的输出，得到摘要用的文字。 */
+    private void parseExtraStats(Slot slot, String text) {
+        String[] parts = text.split("@@SEP");
+        try {
+            if (parts.length > 0) {
+                long total = 0;
+                long avail = 0;
+                for (String line : parts[0].split("\\r?\\n")) {
+                    String t = line.trim();
+                    if (t.startsWith("MemTotal:")) total = firstNumber(t);
+                    else if (t.startsWith("MemAvailable:")) avail = firstNumber(t);
+                }
+                if (total > 0 && avail > 0) {
+                    slot.statRam = gbText(total - avail) + "/" + gbWhole(total) + "G";
+                }
+            }
+            if (parts.length > 1) {
+                String[] lines = parts[1].trim().split("\\r?\\n");
+                String[] tk = lines[lines.length - 1].trim().split("\\s+");
+                if (tk.length >= 4) {
+                    long totalKb = Long.parseLong(tk[1]);
+                    long usedKb = Long.parseLong(tk[2]);
+                    if (totalKb > 0) slot.statStorage = gbText(usedKb) + "/" + gbWhole(totalKb) + "G";
+                }
+            }
+            if (parts.length > 2) {
+                String first = parts[2].trim().split("\\s+")[0];
+                long sec = (long) Double.parseDouble(first);
+                long days = sec / 86400;
+                long hours = (sec % 86400) / 3600;
+                long mins = (sec % 3600) / 60;
+                slot.statUptime = days > 0 ? days + "天" + hours + "小时" : hours + "小时" + mins + "分";
+            }
+            if (parts.length > 3) {
+                Matcher m = Pattern.compile("inet (\\d+\\.\\d+\\.\\d+\\.\\d+)").matcher(parts[3]);
+                if (m.find()) slot.statIp = m.group(1);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "parseExtraStats failed: " + e);
+        }
+    }
+
+    // ---- 定位信息
+
+    /** 读取被控手机最近一次的定位（需要手机开着定位）；能反查地名就显示地名，否则显示坐标。 */
+    private void fetchLocation(final Slot slot) {
+        final String serial = slot.serial;
+        if (serial == null || slot.locLoading) return;
+        slot.locLoading = true;
+        new Thread(() -> {
+            String text = "暂无定位";
+            String coords = "";
+            try {
+                String mode = firstLine(AdbHelper.adbCmd(App.mContext, "-s", serial,
+                        "shell", "settings", "get", "secure", "location_mode"));
+                if ("0".equals(mode.trim())) {
+                    text = "定位已关闭";
+                } else {
+                    String dump = AdbHelper.adbCmd(App.mContext, "-s", serial,
+                            "shell", "dumpsys", "location");
+                    Matcher m = Pattern.compile(
+                            "Location\\[[A-Za-z_]+ (-?\\d+(?:\\.\\d+)?),(-?\\d+(?:\\.\\d+)?)")
+                            .matcher(dump == null ? "" : dump);
+                    if (m.find()) {
+                        double lat = Double.parseDouble(m.group(1));
+                        double lon = Double.parseDouble(m.group(2));
+                        coords = String.format(Locale.US, "%.4f°%s  %.4f°%s",
+                                Math.abs(lat), lat >= 0 ? "N" : "S", Math.abs(lon), lon >= 0 ? "E" : "W");
+                        String place = reverseGeocode(lat, lon);
+                        text = TextUtils.isEmpty(place) ? coords : place;
+                    }
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "fetchLocation failed: " + e);
+            } finally {
+                slot.statLocation = text;
+                slot.statCoords = coords;
+                slot.locTime = SystemClock.elapsedRealtime();
+                slot.locLoading = false;
+                runOnUiThread(() -> {
+                    if (!isFinishing()) refreshTopBar();
+                });
+            }
+        }, "phone-location-" + slot.index).start();
+    }
+
+    /** 用本机的地理编码服务把坐标换成地名；没有服务或没有网络时返回空。 */
+    private String reverseGeocode(double lat, double lon) {
+        try {
+            if (!Geocoder.isPresent()) return "";
+            List<Address> list = new Geocoder(this, Locale.getDefault()).getFromLocation(lat, lon, 1);
+            if (list == null || list.isEmpty()) return "";
+            Address a = list.get(0);
+            StringBuilder sb = new StringBuilder();
+            if (a.getLocality() != null) sb.append(a.getLocality());
+            if (a.getSubLocality() != null) sb.append(a.getSubLocality());
+            if (sb.length() == 0 && a.getAdminArea() != null) sb.append(a.getAdminArea());
+            if (sb.length() == 0 && a.getMaxAddressLineIndex() >= 0) sb.append(a.getAddressLine(0));
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
     private String emptyDash(String value) {
         return TextUtils.isEmpty(value) ? "—" : value;
     }
@@ -1459,21 +2031,124 @@ public class MultiActivity extends Activity {
         s.sendKeyevent(keycode);
     }
 
+    // ---- 截图
+
+    /**
+     * 截取主窗口手机的屏幕，保存到本机相册（图片 / OneStep）。
+     * 优先让手机用 screencap 截原始分辨率的图再拉回来；失败时退回到截取当前窗口里的画面。
+     */
+    private void screenshotFocus() {
+        final Slot f = slots[focusIndex];
+        if (!f.active || f.serial == null) {
+            toast("主窗口还没有连接手机");
+            return;
+        }
+        toast("正在截图…");
+        final Bitmap frameShot = grabCurrentFrame(f);
+        final String serial = f.serial;
+        final String title = slotTitle(f);
+        new Thread(() -> {
+            Bitmap full = null;
+            try {
+                full = captureRemoteScreenshot(serial);
+            } catch (Throwable t) {
+                Log.w(TAG, "remote screencap failed: " + t);
+            }
+            final boolean original = full != null;
+            Bitmap result = original ? full : frameShot;
+            if (result == null) {
+                runOnUiThread(() -> toast("截图失败，请确认手机已连接"));
+                return;
+            }
+            final Uri uri = saveToGallery(result, title);
+            runOnUiThread(() -> toast(uri == null ? "截图保存失败"
+                    : (original ? "截图已保存到相册（原始分辨率）" : "截图已保存到相册")));
+        }, "screenshot").start();
+    }
+
+    /** 取窗口里当前显示的这一帧（去掉黑边）；只在 UI 线程调用，作为远程截图失败时的备用。 */
+    private Bitmap grabCurrentFrame(Slot f) {
+        try {
+            if (f.view == null || !f.view.isAvailable() || f.view.getWidth() <= 0) return null;
+            Bitmap whole = f.view.getBitmap();
+            if (whole == null) return null;
+            int[] r = remoteSize(f);
+            Matrix m = videoMatrix(f.view.getWidth(), f.view.getHeight(), f.rotation, r[0], r[1]);
+            RectF content = new RectF(0, 0, f.view.getWidth(), f.view.getHeight());
+            m.mapRect(content);
+            int left = Math.max(0, Math.round(content.left));
+            int top = Math.max(0, Math.round(content.top));
+            int w = Math.min(whole.getWidth() - left, Math.round(content.width()));
+            int h = Math.min(whole.getHeight() - top, Math.round(content.height()));
+            if (w <= 0 || h <= 0) return whole;
+            return Bitmap.createBitmap(whole, left, top, w, h);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private Bitmap captureRemoteScreenshot(String serial) throws IOException {
+        String remote = "/data/local/tmp/onestep_shot.png";
+        AdbHelper.adbCmd(App.mContext, "-s", serial, "shell", "screencap", "-p", remote);
+        File local = new File(getCacheDir(), "shot_" + System.currentTimeMillis() + ".png");
+        try {
+            AdbHelper.adbCmd(App.mContext, "-s", serial, "pull", remote, local.getAbsolutePath());
+            if (!local.exists() || local.length() == 0) return null;
+            return BitmapFactory.decodeFile(local.getAbsolutePath());
+        } finally {
+            local.delete();
+            AdbHelper.adbCmd(App.mContext, "-s", serial, "shell", "rm", "-f", remote);
+        }
+    }
+
+    private Uri saveToGallery(Bitmap bmp, String title) {
+        String safe = title.replaceAll("[^\\p{L}\\p{N}._-]", "_");
+        String name = "OneStep_" + safe + "_"
+                + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ".png";
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Images.Media.DISPLAY_NAME, name);
+                values.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
+                values.put(MediaStore.Images.Media.RELATIVE_PATH,
+                        Environment.DIRECTORY_PICTURES + "/OneStep");
+                values.put(MediaStore.Images.Media.IS_PENDING, 1);
+                Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+                if (uri == null) return null;
+                try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                    if (out == null) return null;
+                    bmp.compress(Bitmap.CompressFormat.PNG, 100, out);
+                }
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.Images.Media.IS_PENDING, 0);
+                getContentResolver().update(uri, done, null, null);
+                return uri;
+            }
+            File dir = getExternalFilesDir(Environment.DIRECTORY_PICTURES);
+            if (dir == null) return null;
+            File out = new File(dir, name);
+            try (FileOutputStream fos = new FileOutputStream(out)) {
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
+            }
+            return Uri.fromFile(out);
+        } catch (Exception e) {
+            Log.w(TAG, "saveToGallery failed: " + e);
+            return null;
+        }
+    }
+
     private void rebootFocusDevice() {
         final Slot f = slots[focusIndex];
         if (f == null || !f.active || f.serial == null) {
             toast("主窗口还没有连接手机");
             return;
         }
-        new AlertDialog.Builder(this)
-                .setTitle("重启设备")
-                .setMessage("确定重启主窗口中的手机吗？")
-                .setNegativeButton("取消", null)
-                .setPositiveButton("重启", (dialog, which) -> {
-                    toast("正在重启 " + slotTitle(f));
-                    new Thread(() -> AdbHelper.adbCmd(App.mContext, "-s", f.serial,
-                            "shell", "reboot"), "reboot-device").start();
-                }).show();
+        showConfirmDialog("重启设备", "确定重启主窗口中的手机吗？", "重启", () -> {
+            toast("正在重启 " + slotTitle(f));
+            new Thread(() -> AdbHelper.adbCmd(App.mContext, "-s", f.serial,
+                    "shell", "reboot"), "reboot-device").start();
+            return true;
+        });
     }
 
     // ---- 常用应用
@@ -1803,20 +2478,18 @@ public class MultiActivity extends Activity {
     private void showSingleAppEditor(final String pkg) {
         final Slot f = slots[focusIndex];
         if (f.serial == null) return;
-        new AlertDialog.Builder(this)
-                .setTitle(labelFor(pkg))
-                .setItems(new String[]{"替换此应用", "从常用应用中删除"}, (dialog, which) -> {
-                    if (which == 0) {
-                        toast("在编辑列表中取消原应用，并勾选要替换的应用");
-                        showAppPicker();
-                    } else {
-                        List<String> apps = getApps(f.serial);
-                        apps.remove(pkg);
-                        saveApps(f.serial, apps);
-                        refreshApps();
-                        toast("已删除 " + labelFor(pkg));
-                    }
-                }).show();
+        showMenuDialog(labelFor(pkg), new String[]{"替换此应用", "从常用应用中删除"}, which -> {
+            if (which == 0) {
+                toast("在编辑列表中取消原应用，并勾选要替换的应用");
+                showAppPicker();
+            } else {
+                List<String> apps = getApps(f.serial);
+                apps.remove(pkg);
+                saveApps(f.serial, apps);
+                refreshApps();
+                toast("已删除 " + labelFor(pkg));
+            }
+        });
     }
 
     /** 读取设备上所有可见已安装包，并优先合并桌面可启动应用；支持多用户/工作资料。 */
@@ -1917,13 +2590,22 @@ public class MultiActivity extends Activity {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(16), dp(8), dp(16), 0);
-        final EditText search = new EditText(this);
-        search.setSingleLine(true);
-        search.setHint("搜索应用名或包名");
+        final EditText search = styledEdit("搜索应用名或包名");
         final ListView lv = new ListView(this);
         lv.setChoiceMode(ListView.CHOICE_MODE_MULTIPLE);
-        final ArrayAdapter<String> adapter = new ArrayAdapter<>(this,
-                android.R.layout.simple_list_item_multiple_choice, new ArrayList<String>());
+        final ArrayAdapter<String> adapter = new ArrayAdapter<String>(this,
+                android.R.layout.simple_list_item_multiple_choice, new ArrayList<String>()) {
+            @Override
+            public View getView(int position, View convertView, ViewGroup parent) {
+                View row = super.getView(position, convertView, parent);
+                if (row instanceof TextView) {
+                    TextView tv = (TextView) row;
+                    tv.setTextColor(COLOR_INK);
+                    tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                }
+                return row;
+            }
+        };
         lv.setAdapter(adapter);
         box.addView(search, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -1975,15 +2657,11 @@ public class MultiActivity extends Activity {
             }
         });
 
-        new AlertDialog.Builder(this)
-                .setTitle("选择常用应用（共 " + all.size() + " 个）")
-                .setView(box)
-                .setPositiveButton("保存", (d, w) -> {
-                    saveApps(f.serial, new ArrayList<>(selected));
-                    refreshApps();
-                })
-                .setNegativeButton("取消", null)
-                .show();
+        showCardDialog("选择常用应用（共 " + all.size() + " 个）", box, "保存", () -> {
+            saveApps(f.serial, new ArrayList<>(selected));
+            refreshApps();
+            return true;
+        });
     }
 
     // ------------------------------------------------------------ 添加/移除手机
@@ -2080,22 +2758,31 @@ public class MultiActivity extends Activity {
         heading.setTextColor(COLOR_INK);
         heading.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
         heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        heading.setPadding(dp(2), 0, dp(2), dp(10));
+        heading.setPadding(dp(2), 0, dp(2), dp(7));
         card.addView(heading);
+        // 标题下的红色短横线：所有弹窗统一的标识
+        View accent = new View(this);
+        accent.setBackground(roundedBg(COLOR_FOCUS));
+        LinearLayout.LayoutParams accentLp = new LinearLayout.LayoutParams(dp(30), dp(3));
+        accentLp.leftMargin = dp(2);
+        accentLp.bottomMargin = dp(12);
+        card.addView(accent, accentLp);
         card.addView(content, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        TextView cancel = dialogButton("取消", false);
-        TextView ok = dialogButton(positiveText, true);
+        TextView cancel = dialogButton(positiveText == null ? "关闭" : "取消", false);
+        TextView ok = positiveText == null ? null : dialogButton(positiveText, true);
         LinearLayout buttons = new LinearLayout(this);
         buttons.setOrientation(LinearLayout.HORIZONTAL);
         buttons.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams cancelLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        cancelLp.rightMargin = dp(10);
+        if (ok != null) cancelLp.rightMargin = dp(10);
         buttons.addView(cancel, cancelLp);
-        buttons.addView(ok, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        if (ok != null) {
+            buttons.addView(ok, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        }
         LinearLayout.LayoutParams buttonsLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         buttonsLp.topMargin = dp(14);
@@ -2109,11 +2796,13 @@ public class MultiActivity extends Activity {
 
         final AlertDialog dialog = new AlertDialog.Builder(this).setView(holder).create();
         cancel.setOnClickListener(v -> dialog.dismiss());
-        ok.setOnClickListener(v -> {
-            if (positive == null || positive.run()) {
-                dialog.dismiss();
-            }
-        });
+        if (ok != null) {
+            ok.setOnClickListener(v -> {
+                if (positive == null || positive.run()) {
+                    dialog.dismiss();
+                }
+            });
+        }
         dialog.setOnShowListener(d -> {
             Window window = dialog.getWindow();
             if (window != null) {
@@ -2125,6 +2814,63 @@ public class MultiActivity extends Activity {
         });
         dialog.show();
         return dialog;
+    }
+
+    private interface MenuAction {
+        void pick(int which);
+    }
+
+    private TextView menuRow(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        tv.setGravity(Gravity.CENTER_VERTICAL);
+        tv.setPadding(dp(14), dp(12), dp(14), dp(12));
+        tv.setMinHeight(dp(48));
+        boolean danger = text.contains("移除") || text.contains("删除");
+        tv.setTextColor(danger ? 0xFFC62828 : COLOR_INK);
+        StateListDrawable bg = new StateListDrawable();
+        bg.addState(new int[]{android.R.attr.state_pressed}, outlinedBg(0xFFE3DED5, COLOR_LINE));
+        bg.addState(new int[]{}, outlinedBg(0xFFFFFEFC, 0xFFD8D1C6));
+        tv.setBackground(bg);
+        return tv;
+    }
+
+    /** 菜单类弹窗：每个选项一行，和其他弹窗用同一套卡片样式。 */
+    private AlertDialog showMenuDialog(String title, String[] items, final MenuAction action) {
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        final AlertDialog[] ref = new AlertDialog[1];
+        for (int i = 0; i < items.length; i++) {
+            final int which = i;
+            TextView row = menuRow(items[i]);
+            row.setOnClickListener(v -> {
+                if (ref[0] != null) ref[0].dismiss();
+                action.pick(which);
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            if (i > 0) lp.topMargin = dp(8);
+            list.addView(row, lp);
+        }
+        MaxHeightScrollView scroll = new MaxHeightScrollView(this,
+                (int) (getResources().getDisplayMetrics().heightPixels * 0.55f));
+        scroll.addView(list, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        ref[0] = showCardDialog(title, scroll, null, null);
+        return ref[0];
+    }
+
+    /** 确认类弹窗：一段说明文字 + 取消 / 确认。 */
+    private AlertDialog showConfirmDialog(String title, String message, String positiveText,
+                                          DialogAction action) {
+        TextView body = new TextView(this);
+        body.setText(message);
+        body.setTextColor(COLOR_INK);
+        body.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        body.setLineSpacing(0, 1.2f);
+        body.setPadding(dp(2), dp(2), dp(2), dp(2));
+        return showCardDialog(title, body, positiveText, action);
     }
 
     private void showAddDialog(final Slot slot) {
@@ -2794,32 +3540,6 @@ public class MultiActivity extends Activity {
         return sb.toString();
     }
 
-    private void showHistoryPicker(final EditText target) {
-        final List<String> hist = getHistory();
-        if (hist.isEmpty()) {
-            toast("还没有连接过的手机");
-            return;
-        }
-        String[] items = new String[hist.size()];
-        for (int i = 0; i < hist.size(); i++) {
-            items[i] = historyLabel(hist.get(i));
-        }
-        final AlertDialog dlg = new AlertDialog.Builder(this)
-                .setTitle("连接过的手机（长按可删除）")
-                .setItems(items, (d, which) -> {
-                    target.setText(hist.get(which));
-                    target.setSelection(target.getText().length());
-                })
-                .create();
-        dlg.show();
-        dlg.getListView().setOnItemLongClickListener((parent, view, position, id) -> {
-            removeHistory(hist.get(position));
-            dlg.dismiss();
-            toast("已从列表中删除");
-            return true;
-        });
-    }
-
     private boolean addPhone(Slot slot, String addr) {
         if (TextUtils.isEmpty(addr)) {
             toast("请输入手机地址");
@@ -2865,12 +3585,13 @@ public class MultiActivity extends Activity {
     /** 移除前二次确认；主窗口设置菜单和设备长按菜单共用此入口。 */
     private void removePhone(final Slot slot) {
         if (!slot.active) return;
-        new AlertDialog.Builder(this)
-                .setTitle("移除设备？")
-                .setMessage("确定从当前控制界面移除“" + slotTitle(slot) + "”吗？\n\n这会停止该设备的 Scrcpy 连接，但不会删除已保存的设备名称和常用应用设置。")
-                .setNegativeButton("取消", null)
-                .setPositiveButton("移除", (dialog, which) -> removePhoneNow(slot))
-                .show();
+        showConfirmDialog("移除设备？",
+                "确定从当前控制界面移除“" + slotTitle(slot) + "”吗？\n\n"
+                        + "这会停止该设备的 Scrcpy 连接，但不会删除已保存的设备名称和常用应用设置。",
+                "移除", () -> {
+                    removePhoneNow(slot);
+                    return true;
+                });
     }
 
     private void removePhoneNow(Slot slot) {
@@ -2921,39 +3642,40 @@ public class MultiActivity extends Activity {
             showAddDialog(slot);
             return;
         }
-        new AlertDialog.Builder(this)
-                .setTitle(slotTitle(slot) + "  ·  " + slot.addr)
-                .setItems(new String[]{"修改设备名称", "重新连接", "移除这台手机"}, (d, which) -> {
+        showMenuDialog(slotTitle(slot) + "  ·  " + slot.addr,
+                new String[]{"修改设备名称", "重新连接", "移除这台手机"}, which -> {
                     if (which == 0) editSlotName(slot);
                     else if (which == 1) reconnect(slot);
                     else removePhone(slot);
-                })
-                .show();
+                });
     }
 
     private void editSlotName(final Slot slot) {
-        final EditText input = new EditText(this);
-        input.setSingleLine(true);
+        final EditText input = styledEdit("留空则恢复显示设备型号");
         input.setText(slotTitle(slot));
         input.setSelection(input.getText().length());
-        input.setHint("留空则恢复显示设备型号");
-        new AlertDialog.Builder(this)
-                .setTitle("自定义窗口名称")
-                .setMessage("名称会显示在该手机窗口左上角，并按设备保存。")
-                .setView(input)
-                .setNegativeButton("取消", null)
-                .setPositiveButton("保存", (dialog, which) -> {
-                    String name = input.getText().toString().trim();
-                    // 空名称表示不使用自定义名称，自动回退到设备型号。
-                    slot.displayName = name;
-                    if (slot.serial != null) {
-                        if (TextUtils.isEmpty(name)) prefs.edit().remove("display_name_" + slot.serial).apply();
-                        else prefs.edit().putString("display_name_" + slot.serial, name).apply();
-                    }
-                    refreshStatus();
-                    refreshTopBar();
-                })
-                .show();
+        TextView help = new TextView(this);
+        help.setText("名称会显示在该手机窗口左上角，并按设备保存。");
+        help.setTextColor(COLOR_MUTED);
+        help.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        help.setPadding(dp(2), 0, dp(2), dp(10));
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.addView(help);
+        content.addView(input, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(46)));
+        showCardDialog("自定义窗口名称", content, "保存", () -> {
+            String name = input.getText().toString().trim();
+            // 空名称表示不使用自定义名称，自动回退到设备型号。
+            slot.displayName = name;
+            if (slot.serial != null) {
+                if (TextUtils.isEmpty(name)) prefs.edit().remove("display_name_" + slot.serial).apply();
+                else prefs.edit().putString("display_name_" + slot.serial, name).apply();
+            }
+            refreshStatus();
+            refreshTopBar();
+            return true;
+        });
     }
 
     private void showMainMenu() {
@@ -2962,29 +3684,26 @@ public class MultiActivity extends Activity {
             toast("先点窗口里的 + 添加一台手机");
             return;
         }
-        new AlertDialog.Builder(this)
-                .setTitle("设置")
-                .setItems(new String[]{"修改主窗口设备名称", "编辑主窗口手机的常用应用", "重新连接主窗口手机",
-                        "移除主窗口手机", "重新连接全部手机"}, (d, which) -> {
-                    switch (which) {
-                        case 0:
-                            editSlotName(f);
-                            break;
-                        case 1:
-                            showAppPicker();
-                            break;
-                        case 2:
-                            reconnect(f);
-                            break;
-                        case 3:
-                            removePhone(f);
-                            break;
-                        default:
-                            for (Slot slot : slots) reconnect(slot);
-                            break;
-                    }
-                })
-                .show();
+        showMenuDialog("设置", new String[]{"修改主窗口设备名称", "编辑主窗口手机的常用应用",
+                "重新连接主窗口手机", "移除主窗口手机", "重新连接全部手机"}, which -> {
+            switch (which) {
+                case 0:
+                    editSlotName(f);
+                    break;
+                case 1:
+                    showAppPicker();
+                    break;
+                case 2:
+                    reconnect(f);
+                    break;
+                case 3:
+                    removePhone(f);
+                    break;
+                default:
+                    for (Slot other : slots) reconnect(other);
+                    break;
+            }
+        });
     }
 
     // ------------------------------------------------------------- 连接逻辑
